@@ -4771,6 +4771,8 @@
         this.speed = 0;
         this.slipAngle = 0;
         this.angularVel = 0;
+        this.steer = 0;
+        this.driftLoad = 0;
         this.steerVisual = 0;
         this.bodyRoll = 0;
         this.invulnTimer = 0;
@@ -4811,6 +4813,8 @@
         this.speed = 0;
         this.slipAngle = 0;
         this.angularVel = 0;
+        this.steer = 0;
+        this.driftLoad = 0;
         this.steerVisual = 0;
         this.bodyRoll = 0;
         this.invulnTimer = 0.8;
@@ -4826,6 +4830,8 @@
         this.vel.set(Math.sin(this.yaw) * this.speed, 0, Math.cos(this.yaw) * this.speed);
         this.slipAngle = 0;
         this.angularVel = 0;
+        this.steer = 0;
+        this.driftLoad = 0;
         this.invulnTimer = 1.6;
       }
 
@@ -4850,49 +4856,70 @@
         const accelRate = (12.0 + acStat * 7.5) * (isOffroad ? 0.6 : 1.0);
         const steerInput = (input.right ? 1 : 0) - (input.left ? 1 : 0);
 
-        // Auto-accelerate forward (no gas pedal!)
-        if (input.brake) {
-          this.speed = Math.max(8.5, this.speed - (22.0 + ctStat * 4.0) * dt);
-        } else {
-          if (this.speed < topSpeed) this.speed = Math.min(topSpeed, this.speed + accelRate * dt);
-          else this.speed = Math.max(topSpeed, this.speed - 10.5 * dt);
+        // Keep the path tangent independent of the body angle. Catching the
+        // rear should not pull the entire slide into the opposite lane.
+        let course = this.yaw - this.slipAngle;
+        const steps = Math.max(1, Math.ceil(dt * 120));
+        const h = dt / steps;
+        const traction = isOffroad ? 0.78 : biomeGrip;
+        const gripScale = Math.sqrt(traction);
+        const slideSpeed = 0.72 * (29.5 + spStat * 13.5);
+        const response = 1 + 0.23 * ctStat;
+        for (let i = 0; i < steps; i++) {
+          const slip = Math.abs(this.slipAngle);
+          const sliding = THREE.MathUtils.clamp((slip / gripScale - 0.12) / 0.13, 0, 1);
+          if (input.brake) {
+            this.speed = Math.max(8.5, this.speed - (22 + ctStat * 4) * h);
+          } else {
+            // Sideways scrub consumes the available drive. A prolonged
+            // slide bleeds speed until the rear tyres can grip again.
+            const scrub = topSpeed * 0.14 * Math.max(0.4, slip) * sliding;
+            const drive = accelRate * (1 - sliding);
+            this.speed += THREE.MathUtils.clamp(topSpeed - this.speed, -10.5 * h, drive * h) - scrub * h;
+          }
+
+          // Steering builds a signed rear slip demand. A short correction
+          // removes only part of it, so the path keeps curving on release.
+          const axis = -steerInput;
+          const catching = axis * this.driftLoad < 0;
+          const rate = catching ? 19 : axis ? 12 : 17;
+          this.steer += (axis - this.steer) * (1 - Math.exp(-rate * response * h));
+          const pace = THREE.MathUtils.clamp((this.speed - 9) / (slideSpeed - 9), 0, 1);
+          const peak = 0.82 + 0.19 * (1 - traction) + (input.brake ? 0.15 : 0);
+          const magnitude = Math.abs(this.driftLoad);
+          if (axis) {
+            const effort = Math.max(0, axis * this.steer);
+            const build = (catching ? 2.14 : 2.85) * (input.brake ? 1.35 : 1);
+            this.driftLoad += axis * effort * build * pace * h;
+          } else {
+            // Once the rear breaks away, momentum can widen the angle
+            // after release. Countersteering below breakaway restores grip.
+            const grip = THREE.MathUtils.clamp((0.31 * gripScale - magnitude) / 0.14, 0, 1);
+            const rotation = 0.21 * (0.65 - magnitude) * pace;
+            const recovery = isOffroad ? 3.5 : 3.6 * grip * grip * gripScale - rotation;
+            this.driftLoad *= Math.exp(-recovery * response * h);
+          }
+          this.driftLoad = THREE.MathUtils.clamp(this.driftLoad, -peak, peak);
+          this.driftLoad *= Math.exp(-5 * (1 - pace) * h);
+          this.slipAngle += (this.driftLoad - this.slipAngle) * (1 - Math.exp(-6.6 * response * h));
+
+          // Front wheels trim the line. During countersteer the rear
+          // must unwind before the car can start the opposite arc.
+          const speedFactor = Math.min(1, this.speed / 12);
+          const maxTurn = (0.89 + 0.05 * ctStat) * speedFactor / (1 + 0.014 * Math.max(0, this.speed - 16));
+          const front = this.steer * (0.46 - 0.27 * pace) * (catching ? 0.25 : 1);
+          const turn = maxTurn * (front + Math.sin(this.slipAngle) * 0.93)
+            * (0.70 + 0.30 * traction) * (input.brake ? 1.22 : 1);
+          const oldRate = this.angularVel;
+          this.angularVel += (turn - oldRate) * (1 - Math.exp(-14 * response * h));
+          const delta = (oldRate + this.angularVel) * 0.5 * h;
+
+          this.pos.x += Math.sin(course + delta * 0.5) * this.speed * h;
+          this.pos.z += Math.cos(course + delta * 0.5) * this.speed * h;
+          course += delta;
         }
-
-        // High-sensitivity arcade drift yaw & snappy countersteer
-        const turnRate = (2.35 + ctStat * 0.62) * (0.72 + Math.min(0.42, this.speed / 45));
-        const targetAngVel = -steerInput * turnRate * (input.brake ? 1.25 : 1.0);
-        const steerLerp = steerInput === 0 ? (9.5 + ctStat * 3.0) : (12.5 + ctStat * 4.0);
-        this.angularVel = THREE.MathUtils.lerp(this.angularVel, targetAngVel, Math.min(1, steerLerp * dt));
-        this.yaw += this.angularVel * dt;
-
-        // Forward heading vector
-        const fx = Math.sin(this.yaw);
-        const fz = Math.cos(this.yaw);
-        const desiredVx = fx * this.speed;
-        const desiredVz = fz * this.speed;
-
-        // Lateral friction scaled by biome grip (0.52× in Snowy = wide sliding drifts!)
-        const gripBase = isOffroad ? 4.2 : (3.9 + ctStat * 1.45) * biomeGrip;
-        const counterBoost = (Math.abs(steerInput) > 0 && Math.sign(steerInput) === Math.sign(this.slipAngle)) ? 1.65 : 1.0;
-        const latLerp = Math.min(1, gripBase * counterBoost * dt);
-        this.vel.x = THREE.MathUtils.lerp(this.vel.x, desiredVx, latLerp);
-        this.vel.z = THREE.MathUtils.lerp(this.vel.z, desiredVz, latLerp);
-
-        const curLen = Math.hypot(this.vel.x, this.vel.z);
-        if (curLen > 0.01) {
-          this.vel.x = (this.vel.x / curLen) * this.speed;
-          this.vel.z = (this.vel.z / curLen) * this.speed;
-        }
-
-        this.pos.x += this.vel.x * dt;
-        this.pos.z += this.vel.z * dt;
-
-        // Signed slip angle between car heading and velocity direction
-        const velYaw = Math.atan2(this.vel.x, this.vel.z);
-        let diff = this.yaw - velYaw;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        this.slipAngle = diff;
+        this.yaw = course + this.slipAngle;
+        this.vel.set(Math.sin(course) * this.speed, 0, Math.cos(course) * this.speed);
 
         // Visual feedback (wheels, body roll, brake lights, exhaust backfire pops)
         const driftingNow = Math.abs(this.slipAngle) > 0.24 && this.speed > 15;
@@ -4907,7 +4934,7 @@
         this.wrapper.rotation.y = this.yaw;
 
         if (this.built) {
-          this.steerVisual = THREE.MathUtils.lerp(this.steerVisual, -steerInput * 0.45, Math.min(1, 14 * dt));
+          this.steerVisual = THREE.MathUtils.lerp(this.steerVisual, this.steer * 0.45 - this.slipAngle * 0.55, Math.min(1, 14 * dt));
           this.bodyRoll = THREE.MathUtils.lerp(this.bodyRoll, THREE.MathUtils.clamp(-this.angularVel * 0.045, -0.11, 0.11), Math.min(1, 10 * dt));
           this.meshMount.rotation.z = this.bodyRoll;
           this.built.frontPivots.forEach(p => p.rotation.y = this.steerVisual);
@@ -5943,8 +5970,8 @@
         this.trainLastDir = 0;
         this.shakeAmt = 0;
 
-        this.camPos.copy(this.car.pos).addScaledVector(startS.tangent, -21.5).addScaledVector(startS.right,3.3).add(new THREE.Vector3(0,17.4,0));
-        this.camLook.copy(this.car.pos).addScaledVector(startS.tangent, 10.5);
+        this.cameraYaw = this.car.yaw;
+        this.positionFollowCamera();
         this.sceneRen.raceCam.fov = 47;
         this.sceneRen.raceCam.updateProjectionMatrix();
         this.sceneRen.raceCam.position.copy(this.camPos);
@@ -6020,8 +6047,8 @@
         });
         const prompts = {
           1: 'Tap Left/Right rhythmically instead of holding to hold a clean racing line!',
-          2: 'Hold Left/Right slightly longer before a corner to initiate a light drift slide!',
-          3: 'Now tap the OPPOSITE direction to countersteer cleanly out of the slide!',
+          2: 'Hold briefly before the bend, then release. The car will keep drifting.',
+          3: 'Tap the opposite side to reduce the slide. Hold longer to straighten up.',
           4: '🎉 Great form! Finish the track to earn your graduation bonus!'
         };
         document.getElementById('training-prompt-text').textContent = prompts[this.trainStep] || prompts[4];
@@ -6057,23 +6084,23 @@
         badge.classList.add('pop');
       }
 
-      updateRaceCamera(dt) {
-        const near = this.track.getNearestSample(this.car.pos, this.nearestIdx);
-        const s = near ? near.sample : this.track.samples[4];
-        const speedNorm = Math.min(1.2, this.car.speed / 38);
-        const zoom = speedNorm * 4.5 + Math.abs(this.car.slipAngle) * 2.5;
-        const targetPos = new THREE.Vector3()
-          .copy(this.car.pos)
-          .addScaledVector(s.tangent, -(21.5 + zoom))
-          .addScaledVector(s.right, 3.3)
-          .add(new THREE.Vector3(0, 17.4 + zoom * 0.48, 0));
-        const targetLook = new THREE.Vector3()
-          .copy(this.car.pos)
-          .addScaledVector(s.tangent, 10.5 + speedNorm * 6.5);
+      positionFollowCamera() {
+        // Keep the car below centre, with enough road visible on portrait screens.
+        const scale = Math.max(1, Math.min(1.8, 0.82 / this.sceneRen.raceCam.aspect));
+        const distance = (30 + this.car.speed * 0.11) * scale;
+        const dx = Math.sin(this.cameraYaw), dz = Math.cos(this.cameraYaw);
+        const {x, z} = this.car.pos;
+        this.camPos.set(x - dx * distance * 0.55, distance * 0.835, z - dz * distance * 0.55);
+        this.camLook.set(x + dx * distance * 0.22, 0, z + dz * distance * 0.22);
+      }
 
-        const k = Math.min(1, dt * 6.5);
-        this.camPos.lerp(targetPos, k);
-        this.camLook.lerp(targetLook, k);
+      updateRaceCamera(dt) {
+        const speedNorm = Math.min(1.2, this.car.speed / 38);
+        // Follow between the nose and the tyre tracks, independent of road sampling.
+        const targetYaw = this.car.yaw - 0.22 * this.car.slipAngle;
+        const error = targetYaw - this.cameraYaw;
+        this.cameraYaw += Math.atan2(Math.sin(error), Math.cos(error)) * (1 - Math.exp(-7 * dt));
+        this.positionFollowCamera();
 
         // Subtle high-speed FOV sense (47° → 53°)
         const targetFov = 47 + Math.min(6, speedNorm * 4.0 + Math.abs(this.car.slipAngle) * 2.2);
@@ -6101,6 +6128,7 @@
         this.nearestIdx = near.index;
         const isOffroad = near.dist > this.track.roadHalfWidth + 0.85;
 
+        const priorSlip = this.car.slipAngle;
         this.car.update(dt, this.input, isOffroad, cfg.biome.grip);
         if (cfg.type === 'ZEN') this.track.maybeStreamInfinite(this.nearestIdx);
 
@@ -6135,7 +6163,7 @@
 
         // 9-Tier Drift Combo Scoring
         if (drifting) {
-          const ptsAdd = Math.round((absSlip * 260 + this.car.speed * 2.2) * dt);
+          const ptsAdd = (absSlip * 260 + this.car.speed * 2.2) * dt;
           this.liveCombo += ptsAdd;
           this.comboTimer = 2.4;
           let tierIdx = -1;
@@ -6179,7 +6207,7 @@
             if (this.trainTapCount >= 4) { this.trainStep = 2; this.audio.playDrop(); this.updateTrainingUI(); }
           } else if (this.trainStep === 2 && absSlip > 0.25 && this.car.speed > 14) {
             this.trainStep = 3; this.audio.playDrop(); this.updateTrainingUI();
-          } else if (this.trainStep === 3 && dir !== 0 && Math.sign(dir) === Math.sign(this.car.slipAngle) && absSlip > 0.16) {
+          } else if (this.trainStep === 3 && dir !== 0 && Math.sign(dir) === Math.sign(priorSlip) && Math.abs(priorSlip) > 0.16) {
             this.trainStep = 4; this.audio.playSuccess(); this.updateTrainingUI();
           }
         }
